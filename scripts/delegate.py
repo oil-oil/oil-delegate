@@ -31,6 +31,7 @@ SUPPORTED_RUNNERS = (
     "dsh",
     "grok",
     "kimi",
+    "cursor",
 )
 RUNNER_LABELS = {
     "claude": "Claude Code (claude/cc)",
@@ -41,6 +42,7 @@ RUNNER_LABELS = {
     "dsh": "DeepSeek Harness (dsh)",
     "grok": "Grok Build (grok)",
     "kimi": "Kimi Code (kimi)",
+    "cursor": "Cursor (cursor/cursor-agent)",
 }
 RUNNER_BINARIES = {
     "claude": ("claude",),
@@ -51,6 +53,7 @@ RUNNER_BINARIES = {
     "dsh": ("dsh",),
     "grok": ("grok",),
     "kimi": ("kimi",),
+    "cursor": ("cursor-agent",),
 }
 RUNNER_ALIASES = {
     "cc": "claude",
@@ -64,6 +67,8 @@ RUNNER_ALIASES = {
     "deepseek-harness": "dsh",
     "grok-build": "grok",
     "kimi-code": "kimi",
+    "cursor-agent": "cursor",
+    "cursor-cli": "cursor",
 }
 # Bump when the `run --json` result fields change incompatibly.
 CONTRACT_VERSION = 1
@@ -77,6 +82,7 @@ RESUME_TEMPLATES = {
     "dsh": ("{bin}", "tui", "--resume", "{sid}"),
     "grok": ("{bin}", "--resume", "{sid}"),
     "kimi": ("{bin}", "-S", "{sid}"),
+    "cursor": ("{bin}", "--resume", "{sid}"),
 }
 EXIT_NEEDS_ONBOARDING = 10
 EXIT_NEEDS_RUNNER_CHOICE = 11
@@ -210,6 +216,10 @@ def _existing_file(path: Path) -> Path | None:
     return path if path.is_file() else None
 
 
+def _resolve_shim_rel(root: Path, rel: str) -> Path | None:
+    return _existing_file(root / rel.replace("\\", "/"))
+
+
 def resolve_windows_shim(binary: str) -> list[str] | None:
     """Return the argv prefix a .cmd/.bat shim really launches, or None to keep it."""
     path = Path(binary)
@@ -223,7 +233,7 @@ def resolve_windows_shim(binary: str) -> list[str] | None:
 
     match = _SHIM_NODE.search(text)
     if match:
-        target = _existing_file(root / match.group(2))
+        target = _resolve_shim_rel(root, match.group(2))
         if target is None:
             return None
         node = _existing_file(root / "node.exe")
@@ -235,13 +245,13 @@ def resolve_windows_shim(binary: str) -> list[str] | None:
     # An npm node shim also names node.exe in an IF EXIST check, so the exe
     # pattern runs after the node pattern and skips targets that do not exist.
     for match in _SHIM_EXE.finditer(text):
-        target = _existing_file(root / match.group(1))
+        target = _resolve_shim_rel(root, match.group(1))
         if target:
             return [str(target)]
 
     match = _SHIM_DIRECT.search(text)
     if match:
-        target = _existing_file(root / match.group(1))
+        target = _resolve_shim_rel(root, match.group(1))
         return [str(target)] if target else None
 
     for raw in text.splitlines():
@@ -270,6 +280,14 @@ def launch_command(command: list[str]) -> list[str]:
     return [*resolved, *command[1:]] if resolved else command
 
 
+def chatgpt_codex_candidates() -> tuple[Path, ...]:
+    rel = Path("ChatGPT.app/Contents/Resources/codex-cli/bin/codex")
+    return (
+        Path("/Applications") / rel,
+        Path.home() / "Applications" / rel,
+    )
+
+
 def detect_binary(runner: str, config: dict[str, Any]) -> dict[str, Any]:
     env_key = f"OIL_DELEGATE_{runner.upper()}_BIN"
     configured = os.environ.get(env_key) or config.get("runner_paths", {}).get(runner)
@@ -283,6 +301,16 @@ def detect_binary(runner: str, config: dict[str, Any]) -> dict[str, Any]:
             "error": None if is_executable(path) else f"{env_key} or configured path is not executable",
         }
 
+    if runner == "codex" and sys.platform == "darwin":
+        for candidate in chatgpt_codex_candidates():
+            if is_executable(candidate):
+                return {
+                    "installed": True,
+                    "path": str(candidate),
+                    "source": "chatgpt-app",
+                    "error": None,
+                }
+
     for binary in RUNNER_BINARIES[runner]:
         found = shutil.which(binary)
         if found and is_executable(Path(found)):
@@ -295,6 +323,8 @@ def detect_binary(runner: str, config: dict[str, Any]) -> dict[str, Any]:
         Path("/opt/homebrew/bin"),
         Path("/usr/local/bin"),
     ]
+    if os.environ.get("LOCALAPPDATA"):
+        fallback_dirs.append(Path(os.environ["LOCALAPPDATA"]) / "cursor-agent")
     for directory in fallback_dirs:
         for binary in RUNNER_BINARIES[runner]:
             candidate = directory / binary
@@ -305,6 +335,15 @@ def detect_binary(runner: str, config: dict[str, Any]) -> dict[str, Any]:
                     "source": "known-path",
                     "error": None,
                 }
+            if os.name == "nt" and directory.is_dir():
+                win_found = shutil.which(binary, path=str(directory))
+                if win_found and is_executable(Path(win_found)):
+                    return {
+                        "installed": True,
+                        "path": str(Path(win_found).resolve()),
+                        "source": "known-path",
+                        "error": None,
+                    }
 
     if runner == "workbuddy" and sys.platform == "darwin":
         candidate = Path(
@@ -813,14 +852,27 @@ def build_invocation(
         cmd.extend(["--json", "-"])
         return cmd, prompt, env
 
+    if runner == "cursor":
+        cmd = [binary, "-p", "--output-format", "json", "--workspace", str(workspace), "--trust"]
+        if session_id:
+            cmd.extend(["--resume", session_id])
+        cmd.extend(["--mode", "plan"] if mode == "read" else ["--force"])
+        return cmd, prompt, env
+
     raise DelegateError(f"Unsupported runner: {runner}")
 
 
-def resume_command(runner: str, binary: str, session_id: str | None) -> str | None:
+def resume_command(
+    runner: str,
+    binary: str,
+    session_id: str | None,
+    source: str | None = None,
+) -> str | None:
     if not session_id:
         return None
-    # Standard executable names stay short; custom paths are kept in full so the command still works.
-    name = Path(binary).name if Path(binary).name in RUNNER_BINARIES[runner] else binary
+    # Standard executable names stay short unless resolved from an app bundle or custom path.
+    use_short = source not in ("chatgpt-app", "workbuddy-app") and Path(binary).name in RUNNER_BINARIES[runner]
+    name = Path(binary).name if use_short else binary
     return shlex.join(part.format(bin=name, sid=session_id) for part in RESUME_TEMPLATES[runner])
 
 
@@ -907,7 +959,7 @@ def parse_runner_output(
     error: str | None = None
     protocol_ok = True
 
-    if runner in ("claude", "workbuddy", "antigravity"):
+    if runner in ("claude", "workbuddy", "antigravity", "cursor"):
         obj = json_object(raw_out)
         if not obj:
             protocol_ok = False
@@ -918,10 +970,15 @@ def parse_runner_output(
             if obj.get("status") != "SUCCESS":
                 error = error_message(obj.get("error") or obj.get("status"))
         else:
-            session_id = obj.get("session_id") or session_id
+            session_id = obj.get("session_id") or nested_session_id(obj) or session_id
             response = str(obj.get("result") or "")
-            if obj.get("is_error"):
-                error = response or "CLI reported an error"
+            if obj.get("is_error") or (
+                runner == "cursor" and obj.get("subtype") not in (None, "success")
+            ):
+                error = (
+                    error_message(obj.get("error") or response or obj.get("subtype"))
+                    or "CLI reported an error"
+                )
 
     elif runner == "grok":
         obj = json_object(raw_out)
@@ -1126,6 +1183,11 @@ def execute_run(
     exit_code = 1
     env = os.environ.copy()
     env.update(env_updates)
+    if runner == "codex":
+        codex_extra_path = Path(binary_info["path"]).parent.parent / "codex-path"
+        if codex_extra_path.is_dir():
+            current_path = env.get("PATH", "")
+            env["PATH"] = f"{current_path}{os.pathsep}{codex_extra_path}" if current_path else str(codex_extra_path)
 
     popen_args: dict[str, Any] = {}
     if os.name == "posix":
@@ -1177,7 +1239,12 @@ def execute_run(
         "role": getattr(args, "resolved_role", None),
         "workspace": str(workspace),
         "mode": args.mode,
-        "resume_command": resume_command(runner, binary_info["path"], parsed["session_id"]),
+        "resume_command": resume_command(
+            runner,
+            binary_info["path"],
+            parsed["session_id"],
+            source=binary_info.get("source"),
+        ),
         "command": safe_command,
         "environment_overrides": env_updates,
         "output_path": str(paths["output"]),
